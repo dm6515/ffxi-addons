@@ -15,7 +15,7 @@
 
 _addon.name = 'autofight'
 _addon.author = 'local'
-_addon.version = '1.5.1'
+_addon.version = '1.5.2'
 _addon.commands = {'autofight', 'af'}
 
 require('logger')
@@ -51,6 +51,11 @@ local trip = nil
 local warp = nil
 local lock_at = 0
 local box_applied = nil
+local engage_mob = nil
+local engage_at = 0
+local engage_cap = nil
+local last_game_error = ''
+local last_game_at = 0
 
 local path = {
     id = nil,
@@ -499,7 +504,21 @@ local function skip_target(mob)
     blacklist[mob.id] = os.clock() + 45
     reset_path()
     set_run(false)
+    if mob and engage_mob == mob.id then
+        engage_mob = nil
+        engage_at = 0
+    end
     log(string.format("Can't reach %s; ignoring it for 45s.", mob.name or 'that monster'))
+end
+
+local function remember_game_error(reason)
+    last_game_error = reason
+    last_game_at = os.clock()
+end
+
+local function recent_game_error()
+    if last_game_error ~= '' and os.clock() - last_game_at < 20 then return last_game_error end
+    return ''
 end
 
 --------------------------------------------------------------------------------
@@ -511,6 +530,40 @@ local function act(cmd, wait)
     windower.chat.input(cmd)
     next_act = os.clock() + (wait or settings.action_delay or 1.2)
     return true
+end
+
+-- The action packet names the monster. /attack is the other try, on a later
+-- tick, so the two requests never go out together.
+local use_packet = true
+local function send_engage(mob)
+    local fresh = windower.ffxi.get_mob_by_id(mob.id) or mob
+    local sent = false
+    if use_packet and type(fresh.id) == 'number' and type(fresh.index) == 'number' then
+        local ok, err = pcall(function()
+            packets.inject(packets.new('outgoing', 0x01A, {
+                ['Target'] = fresh.id,
+                ['Target Index'] = fresh.index,
+                ['Category'] = 2,
+                ['Param'] = 0,
+                ['X Offset'] = 0,
+                ['Z Offset'] = 0,
+                ['Y Offset'] = 0,
+            }))
+        end)
+        if ok then
+            sent = true
+            next_act = os.clock() + (settings.action_delay or 1.2)
+        else
+            log('Could not engage: ' .. tostring(err))
+        end
+    end
+    if not sent then sent = act('/attack', settings.action_delay) end
+    use_packet = not use_packet
+    if sent then
+        engage_mob = fresh.id or mob.id
+        engage_at = os.clock()
+    end
+    return sent
 end
 
 local function select_target(mob)
@@ -644,8 +697,11 @@ local function try_ws(prof, player, target)
 end
 
 local function engage_range(prof)
-    local range = prof.engage_range or 5
-    if os.clock() < too_far_until then range = math.max(1.5, range - 1.5) end
+    local range = (prof and prof.engage_range) or 5
+    if engage_cap and os.clock() < too_far_until then
+        range = math.min(range, engage_cap)
+    end
+    if range < 0.6 then range = 0.6 end
     return range
 end
 
@@ -664,21 +720,35 @@ local function try_lock(player)
     windower.chat.input('/lockon')
 end
 
+local function melee_role()
+    local role = settings.role
+    return role == 'tank' or role == 'dd'
+end
+
+-- Tank and damage have to reach the weapon, then stay there.
+-- Spacing is a caster standoff. Standing at 10y and sending /attack never engages.
+local function hold_gap(prof)
+    local reach = engage_range(prof or {})
+    if melee_role() then return reach, false end
+    local spaced = tonumber((settings.combat or {}).distance) or 0
+    if spaced > 0 then return spaced, true end
+    return reach, false
+end
+
 -- true while the character is still moving into the chosen spacing.
 local function hold_position(me, target, player, prof)
     if not target or not target.distance then return false end
     local combat = settings.combat or {}
     local dist = math.sqrt(target.distance)
-    local spaced = tonumber(combat.distance) or 0
-    local want = spaced > 0 and spaced or engage_range(prof or {})
-    local band = spaced > 0 and 1.5 or 0.4
+    local want, standoff = hold_gap(prof)
+    local band = standoff and 1.5 or 0.4
     if dist > want + band then
         if not steer(me, target, dist) then
-            if spaced <= 0 then skip_target(target) else set_run(false) end
+            if standoff then set_run(false) else skip_target(target) end
         end
         return true
     end
-    if spaced > 0 and dist + band < want then
+    if standoff and dist + band < want then
         face_away(me, target)
         set_run(true)
         roles.line = 'Backing to ' .. tostring(math.floor(want)) .. 'y'
@@ -689,8 +759,63 @@ local function hold_position(me, target, player, prof)
     local face = combat.face or 'toward'
     if face == 'away' then face_away(me, target)
     elseif face == 'toward' then face_toward(me, target, 0) end
-    if player then try_lock(player) end
+    if player and player.status == 1 then try_lock(player) end
     return false
+end
+
+-- true when this tick is spent getting into melee and requesting the engage.
+local function begin_engage(player, me, target)
+    if not melee_role() or not target then return false end
+    if player.status == 1 then
+        engage_at = 0
+        engage_cap = nil
+        return false
+    end
+    if player.status == 33 then
+        set_run(false)
+        act('/heal', 2)
+        roles.line = 'Standing up'
+        return true
+    end
+    if not ensure_selected(target) then
+        set_run(false)
+        roles.line = 'Targeting ' .. (target.name or 'enemy')
+        return true
+    end
+    if engage_mob ~= target.id then
+        engage_mob = target.id
+        engage_at = 0
+    end
+    if not target.distance then
+        set_run(false)
+        roles.line = 'No distance to ' .. (target.name or 'target')
+        return true
+    end
+    local prof = job_profile(player.main_job)
+    local dist = math.sqrt(target.distance)
+    local reach = engage_range(prof)
+    if dist > reach + 0.4 then
+        local spaced = tonumber(settings.combat and settings.combat.distance) or 0
+        if spaced > reach + 0.5 then
+            roles.line = string.format('Closing to melee %.0fy (spacing %.0fy cannot swing)', reach, spaced)
+        else
+            roles.line = string.format('Closing to %s (%.1fy)', target.name or 'target', dist)
+        end
+        if not steer(me, target, dist) then skip_target(target) end
+        return true
+    end
+    set_run(false)
+    face_toward(me, target, 0)
+    local why = recent_game_error()
+    if os.clock() < next_act or (engage_at > 0 and os.clock() - engage_at < 2) then
+        roles.line = why ~= '' and ('Engage: ' .. why) or ('Waiting for engage on ' .. (target.name or 'target'))
+        return true
+    end
+    if send_engage(target) then
+        roles.line = why ~= '' and ('Engaging ' .. (target.name or 'target') .. ' (' .. why .. ')')
+            or ('Engaging ' .. (target.name or 'target'))
+    end
+    return true
 end
 
 local function fight(player, me, target, prof)
@@ -711,7 +836,11 @@ local function fight(player, me, target, prof)
     local engaged = player.status == 1
     if not engaged and try_abilities(prof, false) then return end
     if not engaged then
-        act('/attack', settings.action_delay)
+        face_toward(me, target, 0)
+        set_run(false)
+        if send_engage(target) then
+            roles.line = 'Engaging ' .. (target.name or 'target')
+        end
         return
     end
     local tp_now = player.vitals and player.vitals.tp or 0
@@ -774,6 +903,19 @@ local function print_status()
         log('Priority names: ' .. table.concat(settings.priority, ', '))
     end
     if job ~= '--' then show_job(job) end
+    local player = windower.ffxi.get_player()
+    local target = windower.ffxi.get_mob_by_target('t') or windower.ffxi.get_mob_by_target('bt')
+    if player and target and target.distance and player.main_job then
+        local reach = engage_range(job_profile(player.main_job))
+        log(string.format('Target %s at %.1fy. Melee range %.1fy. %s.',
+            target.name or 'target', math.sqrt(target.distance), reach,
+            player.status == 1 and 'Engaged' or 'Not engaged'))
+    elseif player then
+        log(player.status == 1 and 'Engaged. No target.' or 'Not engaged. No target.')
+    end
+    local why = recent_game_error()
+    if why ~= '' then log('Last game message: ' .. why) end
+    if roles.line and roles.line ~= '' then log(roles.line) end
 end
 
 local function parse_ws(args, from)
@@ -861,6 +1003,7 @@ local HELP = {
     '  //af distance <yalms|loaded>   chase range, loaded keeps anything the client can see',
     '  //af main <name|me>            other instances follow and assist this character',
     '  //af follow <yalms>            how close supporters stay to the main',
+    '  Tank and damage close to the melee range, then engage. Spacing is for casters.',
     '  Overlay: Face, Lock on, Spacing, job abilities with a TP step, and bard songs.',
     '  //af ja add <Name> [me|t] [tp]   use the ability once TP is at least this value',
     '  //af names <a, b, c>      priority list, first name wins',
@@ -1116,12 +1259,26 @@ end)
 windower.register_event('incoming text', function(text)
     if not enabled or type(text) ~= 'string' then return end
     local plain = text:lower()
-    if plain:find('too far', 1, true) then
-        too_far_until = os.clock() + 4
-        next_act = math.max(next_act, os.clock() + 1.5)
+    if plain:find('too far', 1, true) or plain:find('out of range', 1, true) then
+        remember_game_error('too far')
+        too_far_until = os.clock() + 8
+        engage_at = 0
+        local target = windower.ffxi.get_mob_by_target('t') or windower.ffxi.get_mob_by_target('bt')
+        if target and target.distance then
+            engage_cap = math.max(0.6, math.sqrt(target.distance) - 0.7)
+        end
+        next_act = math.max(next_act, os.clock() + 0.3)
     elseif plain:find('unable to see', 1, true) or plain:find('cannot see', 1, true) then
+        remember_game_error('cannot see')
         local target = windower.ffxi.get_mob_by_target('t')
         if target and target.id then skip_target(target) end
+    elseif plain:find('cannot attack', 1, true) or plain:find('unable to attack', 1, true) then
+        remember_game_error('cannot attack')
+        engage_at = 0
+    elseif plain:find('no valid target', 1, true) or plain:find('must select', 1, true) then
+        remember_game_error('no target')
+        engage_at = 0
+        pending_id = nil
     end
 end)
 
@@ -1132,6 +1289,10 @@ windower.register_event('zone change', function()
     trip = nil
     warp = nil
     forced_id = nil
+    engage_mob = nil
+    engage_at = 0
+    engage_cap = nil
+    last_game_error = ''
     set_run(false)
 end)
 
@@ -1412,6 +1573,7 @@ end
 
 local function run_role(role, env, player, target)
     if roles.perform_songs(env) then return end
+    if target and begin_engage(player, env.me, target) then return end
     local spaced = tonumber(settings.combat and settings.combat.distance) or 0
     if role == 'healer' then
         local busy = healer.think(env)

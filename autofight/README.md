@@ -22,6 +22,8 @@ Commands:
 Roles:  
 tank holds hate and faces the enemy. dd uses job abilities and skillchain weaponskills. healer cures and maintains buffs. support sings, rolls, or places geomancy bubbles. mage enfeebles and nukes, and magic bursts when a skillchain is up.
 
+Tank and damage dealer walk into the melee range before they attack. Spacing is a caster standoff, so a tank set to 10 yalms still closes to the weapon range. If the game says the target is too far, the next try steps closer. `//af status` prints the distance, the melee range, and the last game message.
+
 Target modes:  
 priority fights typed names, earlier names first, inside the chase distance. aggressive fights the nearest monster inside that distance. manual fights only the monster you already have targeted.
 
