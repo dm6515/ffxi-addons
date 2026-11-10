@@ -15,7 +15,7 @@
 
 _addon.name = 'autofight'
 _addon.author = 'local'
-_addon.version = '1.5.2'
+_addon.version = '1.5.3'
 _addon.commands = {'autofight', 'af'}
 
 require('logger')
@@ -380,24 +380,6 @@ local function ability_ready(name)
     return timer == nil or timer <= 0
 end
 
-local function party_ids()
-    local ids = {}
-    local party = windower.ffxi.get_party()
-    if not party then return ids end
-    local keys = {
-        'p0','p1','p2','p3','p4','p5',
-        'a10','a11','a12','a13','a14','a15',
-        'a20','a21','a22','a23','a24','a25',
-    }
-    for i = 1, #keys do
-        local member = party[keys[i]]
-        if type(member) == 'table' and type(member.mob) == 'table' and member.mob.id then
-            ids[member.mob.id] = true
-        end
-    end
-    return ids
-end
-
 local function blacklisted(id)
     local exp = blacklist[id]
     if not exp then return false end
@@ -406,13 +388,6 @@ local function blacklisted(id)
         return false
     end
     return true
-end
-
-local function claim_ok(mob, player, ids)
-    local claim = mob.claim_id
-    if not claim or claim == 0 then return true end
-    if claim == player.id then return true end
-    return ids[claim] == true
 end
 
 local function is_monster(mob, player)
@@ -608,7 +583,6 @@ local function choose_target(me, player)
         if locked and is_monster(locked, player) then return locked end
         forced_id = nil
     end
-    local ids = party_ids()
     local mode = settings.mode
     local leash = tonumber(settings.distance) or 20
     if leash <= 0 then leash = 2000 end
@@ -617,10 +591,8 @@ local function choose_target(me, player)
 
     if mode == 'manual' then
         local current = windower.ffxi.get_mob_by_target('t') or windower.ffxi.get_mob_by_target('bt')
-        if current and is_monster(current, player) and claim_ok(current, player, ids) and not blacklisted(current.id) then
-            local limit = leash
-            if current.claim_id == player.id then limit = limit + 10 end
-            if math.sqrt(current.distance) <= limit then return current end
+        if current and is_monster(current, player) and not blacklisted(current.id) then
+            if math.sqrt(current.distance) <= leash then return current end
         end
         return nil
     end
@@ -637,12 +609,11 @@ local function choose_target(me, player)
     local mobs = windower.ffxi.get_mob_array()
     if not mobs then return nil end
     for _, mob in pairs(mobs) do
-        if is_monster(mob, player) and claim_ok(mob, player, ids) and not blacklisted(mob.id) then
+        if is_monster(mob, player) and not blacklisted(mob.id) then
             local dz = math.abs((mob.z or 0) - (me.z or 0))
             local dist = math.sqrt(mob.distance)
-            local limit = (mob.claim_id == player.id) and (leash + 10) or leash
             local rank = name_rank(mob.name)
-            local allowed = dz <= max_z and dist <= limit
+            local allowed = dz <= max_z and dist <= leash
             if allowed and mode == 'priority' then allowed = rank ~= nil end
             if allowed then
                 local candidate = { mob = mob, dist = dist, rank = rank or 9999 }
